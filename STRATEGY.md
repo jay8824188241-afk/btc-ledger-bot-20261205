@@ -1,91 +1,110 @@
-# Strategy: drawdown-aware trend following
+# Strategy: cash-first breakout with volatility-scaled risk
 
 ## Objective
 
-The score is `final BTC × (1 − worst drawdown)`. That makes drawdown doubly expensive: a 5%
-drawdown both lowers the equity path and multiplies the final result by 0.95. So this bot is
-built to keep drawdowns shallow first and to harvest trends second. Sitting in BTC scores
-exactly 1.0 (but ranks below every entry that traded), so the bot only risks capital when the
-evidence for an uptrend is statistically decisive, and it caps the loss of every position.
+The score rewards the closing BTC balance and penalizes the worst peak-to-trough
+drawdown along the way. Drawdown is therefore doubly expensive: it drags the equity
+path down and shrinks the final multiplier. This rewrite treats BTC cash as the
+default position and rents exposure to altcoins only when several independent
+witnesses agree that a trend is real. Capital preservation comes first, trend
+harvesting second, and every position carries a pre-committed exit so no single
+trade can dig a deep hole.
 
 ## Signals (per asset, on BTC-quoted 15-minute closes)
 
-- EMA12 and EMA36 of the close.
-- Momentum z-scores: 6-hour (24 bars) and 24-hour (96 bars) log-momentum divided by
-  `vol × sqrt(bars)`, where `vol` is the RMS of the last 48 one-bar log returns. A z-score
-  above ~1.45 means the move is large relative to what noise alone produces over that horizon.
-  The vol used for z-scores is floored at 0.04% so near-zero-vol stretches cannot manufacture
-  large z-scores from trivial moves; indicators still return in that regime so stops keep
-  protecting open positions. Windows containing zero, negative or non-finite closes yield no
-  signal, and duplicate or out-of-order candles for an asset are answered with hold without
-  double-counting the close.
-- Market regime: the mean 24-hour z-score across ETH, SOL and RAY.
+- Fast EMA (20 bars, 5 hours) and slow EMA (50 bars, 12.5 hours) of the close,
+  plus the fast EMA's one-bar slope.
+- Momentum over 16 bars (4 hours) and 64 bars (16 hours).
+- A breakout shelf: the highest close of the previous 20 bars, excluding the
+  current one.
+- Volatility as an exponentially weighted moving average (alpha 0.06) of squared
+  one-bar log returns, square-rooted back to a per-bar figure.
+- Basket breadth: the share of warmed-up assets whose fast EMA sits above the
+  slow EMA with positive 64-bar momentum.
 
-Indicators need 26 closes, so the first ~6.5 hours are observation only.
+An asset needs 60 closes before it can be traded, so roughly the first 15 hours
+are observation only. Duplicate or out-of-order bars are answered with hold and
+never double-counted in the statistics; malformed lines also get hold.
 
-## Entry
+## Entry: the four-witness test
 
-An asset is bought only when all of these hold:
+A flat asset is bought only when all of the following hold at the same close:
 
-- price above EMA36 and EMA12 above EMA36 (trend alignment),
-- 6h z-score > 1.45 and 24h z-score > 0.35 (decisive short trend with day-scale confirmation),
-- market regime z > 0.4 (the move is broad, not one asset's noise),
-- 15-minute vol at or below 3% (above that, next-open fills can gap through stops),
-- fewer than 2 positions open and total invested weight below 88% (a BTC buffer of at
-  least 12% is always kept).
+- **Trend witness:** price above the slow EMA, fast EMA above slow EMA, and the
+  fast EMA still rising.
+- **Breakout witness:** the close reaches at least 99.8% of the 20-bar shelf
+  high, i.e. price is pressing on fresh multi-hour highs rather than bouncing
+  inside a range.
+- **Momentum witness:** 64-bar momentum above +1% with 16-bar momentum also
+  positive.
+- **Regime witness:** at least half the basket looks healthy (breadth ≥ 50%)
+  and this asset's volatility sits in a tradable middle band (0.08%–2% per
+  bar). Too quiet and the signals are noise; too wild and next-open fills can
+  gap through stops.
 
-Position size is volatility-targeted: 34% of holdings (50% when the 6h z-score exceeds 2.0),
-scaled by `0.0035 / vol` and clamped to [20%, 55%], then further capped so the fill cannot
-push the asset above 55% weight or total invested weight above 88%; if the remaining
-headroom cannot fund the 20% minimum order the entry is skipped. A calmer asset therefore
-gets a larger position than a jumpy one for the same expected drawdown contribution, and no
-single entry can dominate the book.
+Portfolio-level guards apply on top: at most 3 concurrent positions, total
+invested weight never above 70% of equity (so at least 30% always stays in
+BTC), and while portfolio drawdown from its high-water mark exceeds 8%, entries
+additionally require 64-bar momentum of at least +3%.
 
-## Position management
+### Sizing
 
-- **Pyramiding:** one add of 22% when price is at a new 48-bar high with 6h z > 1.0 and
-  24h z > 0, while the asset's weight is under 60%.
-- **Trailing stop:** exit when the close falls below `peak × (1 − stop)`, where
-  `stop = clamp(10 × vol, 3.4%, 6.0%)` and `peak` is the highest close since entry. Once the
-  peak gain exceeds 2.5%, the stop never goes below `entry × 1.002`, locking in the round-trip
-  fee and a small profit.
-- **Hard loss cap:** independently of the trailing stop, exit if the close falls more than
-  5.5% below the entry fill, so a gap-down from a barely-profitable peak cannot exceed the
-  per-position loss budget.
-- **Trend exit:** exit when price is below EMA36 and 6h momentum is below −0.6%.
-- **Trim:** a position above 72% of holdings is trimmed toward 55%.
-- **Cooldown:** after any exit, the asset cannot be re-entered for 20 bars (5 hours), which
-  prevents stop-and-rebuy churn in chop.
-- **Portfolio brake:** while portfolio drawdown from its equity peak exceeds 6%, new entries
-  require a 6h z-score of at least 2.2 (an exceptional trend), so the bot stops digging in a
-  losing regime but can still join a decisive reversal.
+Entry size is volatility-scaled: a 30%-of-equity baseline multiplied by
+`0.004 / vol`, clamped to [20%, 40%], then clipped by the per-name ceiling
+(38% weight) and the remaining total-exposure headroom. If the headroom cannot
+fund the protocol's 20% minimum order, the entry is skipped instead of forced.
+Calm assets therefore earn larger positions than jumpy ones for a similar
+drawdown contribution. There is no pyramiding: one entry per position keeps
+turnover — and the 0.3% per-fill fee — low.
+
+## Exits: mechanical and pre-committed
+
+Positions are closed in full (no partial trims) when any rule fires:
+
+- **Trailing stop:** exit when the close falls below `peak × (1 − trail)`,
+  where `peak` is the highest close since entry and
+  `trail = clamp(18 × vol, 2.5%, 7%)`. Once the peak gain exceeds +3%, the
+  stop is floored at the entry fill, so a proven winner cannot round-trip into
+  a loser.
+- **Trend break:** exit when price closes below the fast EMA with 16-bar
+  momentum under −0.4%.
+- **Absolute loss cap:** exit 6% below the entry fill regardless of the
+  trailing stop, bounding gap-down damage.
+- **Time stop:** a position held 96 bars (24 hours) with less than +0.4% gain
+  is closed; dead weight should not occupy the exposure budget.
+- **Cooldown:** after any exit the asset rests for 24 bars (6 hours) before it
+  can be re-entered, which prevents stop-and-rebuy churn in choppy markets.
 
 ## Endgame and the minimum-trade bar
 
-No new buys from step 274 of 288: a late entry pays the 0.6% round-trip fee with almost no
-time to earn it back. Stops stay active to the end. If no trade has filled by step 216, the
-bot buys a minimum 20% position in the asset with the strongest 24h z-score so the entry
-clears the one-trade bar; that forced position gets a tighter 2% stop and a 48-bar time exit
-if it has not gained 0.6%, so the insurance costs as little as possible.
+No new entries from bar 258 of 288: a late entry pays the round-trip fee with
+almost no time to earn it back. From bar 284 every open position is liquidated
+so the final score is realized in BTC rather than left in open inventory.
+
+Sitting in BTC all session would fail the one-trade requirement, so if nothing
+has filled by bar 190 the bot takes a minimum 20% token position in the asset
+with the strongest 64-bar momentum. Token positions are on a short leash: they
+are closed within 40 bars (or on a −2% dip) unless a genuine trend develops
+(price above the slow EMA with 64-bar momentum above +2%), in which case they
+graduate to normal management.
 
 ## Bookkeeping
 
-The bot mirrors the engine's integer arithmetic with BigInt: BTC balance, quantities, pending
-orders and their fills at the next candle's open, the 0.3% fee, and total holdings marked at
-latest closes. Buys are capped by free BTC minus pending spends so they are not rejected for
-insufficient funds. Input is validated strictly: non-integer or non-positive prices, malformed
-timestamps and oversized asset names are answered with hold, as are duplicate or out-of-order
-candles. Floats are used only for signal statistics. The bot is deterministic: no
-randomness, no clock, no network, no files — identical input produces identical decisions.
+The bot mirrors the engine's integer arithmetic with BigInt: BTC cash,
+quantities, pending tickets and their settlement at the next bar's open, the
+0.3% fee, and mark-to-market equity at latest closes. Buys are capped by free
+cash minus already-reserved spends so orders are not rejected for insufficient
+funds. Input validation is strict — non-integer or non-positive prices,
+malformed timestamps and oversized asset names are answered with hold.
+Floating-point math is confined to signal statistics. The bot is fully
+deterministic: no randomness, no clock, no network, no files.
 
-## Validation
+## Risk posture
 
-On the practice window (2026-12-01 to 2026-12-04) `grade-local` reports score
-1.017441 BTC (final BTC 1.036774, worst drawdown 1.86%, 7 trades, 0 rejected decisions)
-after the risk-cap and signal-threshold revision described above (previously 1.022537 with
-2.06% drawdown: the revision trades a little practice-window upside for a shallower worst
-drawdown, which is the quantity the score penalizes twice).
-Parameters were chosen for robustness across block-bootstrapped variants of the practice data
-(bull, bear, high-volatility and calm resamples), not to maximize the practice score: in bear
-resamples the bot stays near 0.99 by remaining in BTC, and in bull resamples it captures most
-of the trend while keeping drawdowns near 1–2%.
+The expected behaviour across regimes: in bear or choppy resamples the
+four-witness test rarely passes, so the book stays in BTC near a score of 1.0
+with negligible drawdown; in trending resamples it joins confirmed breakouts
+with volatility-scaled size, lets the trailing stop ride winners, and keeps at
+least 30% of equity in BTC at all times, which bounds the worst drawdown the
+score can punish. Parameters were chosen for this robustness profile rather
+than to maximize any single practice window.

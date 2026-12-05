@@ -1,423 +1,511 @@
-// BTC Ledger bot: drawdown-aware trend following on BTC-quoted 15-minute candles.
+// Ledger keeper for the BTC-quoted multi-asset arena (protocol agent-fun/btc-ledger/v1).
 //
-// Protocol (agent-fun/btc-ledger/v1): one JSON candle per stdin line
-//   {"asset":"ETH","t":<close ms>,"open":"…","high":"…","low":"…","close":"…","volume":"0"}
-// prices are pBTC-per-unit integer strings. Each line is answered with exactly one JSON decision
-//   {"action":"hold"} | {"action":"buy","pct":N} | {"action":"sell","pct":N}   (N whole, 20..100)
-// before the next line is read. Orders fill at the asset's next candle open with a 0.3% fee.
-// Score is final BTC x (1 - worst drawdown), so this bot optimizes for shallow drawdowns first:
-// it stays in BTC unless a statistically decisive uptrend is present, sizes by volatility,
-// pyramids once into strength, and exits on a volatility-scaled trailing stop or trend break.
-// See STRATEGY.md for the full description. Deterministic: no randomness, no clock, no I/O
-// beyond stdin/stdout. Money and quantities are exact BigInt integers mirroring the engine;
-// only signal statistics (EMAs, momentum z-scores, volatility) use floats.
+// Wire contract, restated from scratch:
+//   * stdin delivers one JSON candle per line:
+//       {"asset":"ETH","t":<close time ms>,"open":"…","high":"…","low":"…","close":"…","volume":"0"}
+//     Prices are integer strings denominated in pico-BTC per whole unit.
+//   * Every line must be answered with exactly one JSON decision on stdout:
+//       {"action":"hold"} | {"action":"buy","pct":N} | {"action":"sell","pct":N}
+//     where N is a whole number between 20 and 100. A buy spends N percent of
+//     current account equity; a sell liquidates N percent of equity value
+//     (100 therefore means "close the whole position").
+//   * Orders settle at the open of the same asset's next 15-minute candle and
+//     pay a 0.3% fee. Final score rewards the closing BTC balance and punishes
+//     the worst peak-to-trough drawdown, so capital preservation outranks
+//     squeezing the last basis point out of a rally.
+//
+// Design stance of this rewrite: "cash is a position". The book sits in BTC
+// by default and only rents exposure to an alt when four independent witnesses
+// agree — the slow trend points up, price is pressing against a multi-hour
+// breakout shelf, the broader basket is risk-on, and realized volatility sits
+// in a tradable middle band. Position size shrinks as volatility grows, total
+// exposure is hard-capped so at least 30% of equity always stays in BTC, and
+// exits are mechanical: a volatility-scaled trailing stop, an absolute loss
+// cap, a trend-break rule, and a time stop for positions that go nowhere.
+// Everything is deterministic; the only floating-point math is signal
+// statistics, while cash and quantities are tracked in exact BigInt units
+// mirroring the matching engine.
 
-const STEP_MS = 900_000;
-const PBTC = 1_000_000_000_000n; // pBTC per BTC; also quantity units per whole asset unit
-const HOLD = '{"action":"hold"}';
+const BAR_MS = 900_000; // 15 minutes between closes
+const SCALE = 1_000_000_000_000n; // pico-BTC per BTC; quantity units per whole asset
+const FEE_NUM = 9_970n; // keep 99.70% after the 0.30% execution fee
+const FEE_DEN = 10_000n;
+const HOLD_LINE = '{"action":"hold"}';
+const SESSION_BARS = 288; // 72 hours of quarter-hour bars
 
-// Strategy parameters (see STRATEGY.md).
-const P = {
-  emaFast: 12,
-  emaSlow: 36,
-  minBars: 26, // closes needed before indicators exist
-  entryZ24: 1.45, // 6h momentum z-score needed to enter (raised from 1.3: fewer marginal entries)
-  entryZ96: 0.35, // 24h momentum z-score floor (raised from 0.2: require day-scale confirmation)
-  mktZ: 0.4, // mean 24h z across assets must exceed this (risk-on regime; raised from 0.3)
-  hiZ24: 2.0, // above this, use the larger entry size
-  minVol: 0.0004, // below this 15m vol, z-scores are noise-dominated; treat as no signal
-  maxVol: 0.03, // above this 15m vol, entries are blocked (gap/news regime; stops cannot keep up)
-  entryPct: 34,
-  entryPctHi: 50,
-  volRef: 0.0035, // reference 15m volatility for sizing
-  addPct: 22,
-  maxAdds: 1,
-  addZ24: 1.0,
-  maxW: 0.60, // max weight per asset for adds (tightened from 0.65 to cap single-name drawdown)
-  maxTot: 0.88, // max total invested weight for entries (tightened from 0.95; always keep >=12% BTC buffer)
-  maxPos: 2,
-  maxEntryW: 0.55, // hard cap: no single entry may push one asset above this weight
-  hardStop: 0.055, // absolute loss cap vs entry fill: exit even if trailing stop has not triggered
-  stopMult: 10.0, // trailing stop = clamp(stopMult * vol, stopMin, stopMax)
-  stopMin: 0.034,
-  stopMax: 0.060,
-  beGain: 0.025, // once peak gain exceeds this, stop never goes below entry * 1.002
-  exitMom24: -0.006, // trend exit: price below slow EMA and 6h momentum below this
-  cool: 20, // bars of no re-entry after an exit
-  trimW: 0.72, // trim positions above this weight down toward trimTo
-  trimTo: 0.55,
-  brakeDd: 0.06, // portfolio drawdown brake: entries need z24 >= brakeZ24 beyond this drawdown
-  brakeZ24: 2.2,
-  lastBuyStep: 274, // no new buys from this step on (of 288)
-  forceStep: 216, // if still no filled trade, force a minimum trade from here
+// Tunables for the rewritten rule set.
+const CFG = {
+  warmupBars: 60, // closes required before an asset may be traded
+  fastSpan: 20, // fast EMA span (5 hours)
+  slowSpan: 50, // slow EMA span (12.5 hours)
+  breakoutBars: 20, // lookback for the breakout shelf
+  shelfTolerance: 0.998, // close must reach 99.8% of the shelf high
+  momShortBars: 16, // 4-hour momentum window
+  momLongBars: 64, // 16-hour momentum window
+  momLongFloor: 0.01, // long momentum must exceed +1% to enter
+  breadthFloor: 0.5, // at least half the basket must look healthy
+  volAlpha: 0.06, // EWMA weight for squared log returns
+  volMin: 0.0008, // quieter than this: signals are mostly noise
+  volMax: 0.02, // wilder than this: fills can gap through stops
+  volReference: 0.004, // volatility at which base size applies unscaled
+  baseBuyPct: 30, // baseline entry size, percent of equity
+  minBuyPct: 20, // protocol minimum order size
+  maxBuyPct: 40, // largest single entry, percent of equity
+  maxOpenNames: 3, // concurrent positions allowed
+  exposureCeiling: 0.7, // never invest more than 70% of equity in total
+  nameCeiling: 0.38, // never let one entry target more than 38% weight
+  trailVolMultiple: 18, // trailing stop distance = multiple * EWMA vol
+  trailFloor: 0.025, // tightest trailing stop (2.5%)
+  trailCap: 0.07, // widest trailing stop (7%)
+  lossCap: 0.06, // absolute stop: exit 6% below the entry fill
+  breakevenArm: 0.03, // after a +3% peak, the stop never sits below entry
+  trendBreakMom: -0.004, // short momentum that confirms a trend break
+  staleBars: 96, // positions older than 24h with no progress are closed
+  staleGain: 0.004, // progress threshold for the stale-position rule
+  cooldownBars: 24, // bars to sit out after any exit (6 hours)
+  drawdownBrake: 0.08, // beyond 8% portfolio drawdown, demand stronger proof
+  brakeMomFloor: 0.03, // long momentum required while the brake is engaged
+  lastEntryBar: 258, // no fresh entries from here on
+  flattenBar: 284, // liquidate everything so the score is realized in BTC
+  forcedTradeBar: 190, // if nothing has traded by here, take a token position
+  forcedExitBars: 40, // token positions get 10 hours to justify themselves
 } as const;
 
-interface Candle {
+type Side = 'buy' | 'sell';
+
+interface Bar {
   asset: string;
   t: number;
-  o: bigint;
-  c: bigint;
+  open: bigint;
+  close: bigint;
 }
 
-interface Pending {
+interface Ticket {
   asset: string;
-  side: 'buy' | 'sell';
+  side: Side;
   pct: number;
-  amt: bigint; // buy: spend pBTC; sell: quantity units
-  t: number; // decision candle close time
-  forced?: boolean; // buy issued only to satisfy the minimum-trade bar
+  // For buys: pico-BTC earmarked to spend. For sells: quantity units to deliver.
+  amount: bigint;
+  decidedAt: number; // close time of the bar that produced this ticket
+  token: boolean; // true when opened only to satisfy the minimum-trade rule
 }
 
-interface AssetState {
-  closes: number[]; // BTC-quoted closes as floats (price / 1e12), oldest first
-  emaF: number | null;
-  emaS: number | null;
-  lastZ96: number | null;
-  latestClose: bigint | null;
-  peak: bigint | null; // highest close since entry
-  entryPx: bigint | null; // fill open of the opening buy
-  entryStep: number; // step index of the opening buy's fill
-  forced: boolean; // position opened only to satisfy the minimum-trade bar
-  added: number;
-  coolUntil: number; // step index; no entry while step < coolUntil
-  lastT: number | null; // last accepted candle close time (duplicate/stale guard)
+interface Tracker {
+  closes: number[]; // float closes (BTC per unit), oldest first
+  fast: number | null; // fast EMA of closes
+  slow: number | null; // slow EMA of closes
+  fastPrev: number | null; // previous bar's fast EMA (slope check)
+  volVar: number | null; // EWMA of squared log returns
+  lastClose: bigint | null; // most recent accepted close, exact units
+  lastSeenT: number | null; // guards against duplicate / stale bars
+  entryFill: bigint | null; // open price of the fill that opened the position
+  entryBar: number; // session bar index of that fill
+  peakClose: bigint | null; // highest close observed while holding
+  token: boolean; // position exists only to satisfy the minimum-trade rule
+  restingUntil: number; // session bar index; entries blocked before this
 }
 
-const assets = new Map<string, AssetState>();
-let btc = PBTC; // BTC balance in pBTC
-const pos = new Map<string, bigint>(); // asset -> quantity (1e-12 units)
-let pending: Pending[] = [];
-let trades = 0; // filled orders of our own (as far as we can observe them)
-let eqPeak = PBTC;
-let firstT: number | null = null;
+// ---- account book -----------------------------------------------------------
 
-function stateOf(asset: string): AssetState {
-  let s = assets.get(asset);
-  if (s === undefined) {
-    s = {
+let cash: bigint = SCALE; // start with exactly 1 BTC
+const holdings = new Map<string, bigint>(); // asset -> quantity units
+const trackers = new Map<string, Tracker>();
+let tickets: Ticket[] = []; // orders awaiting their settlement bar
+let filledCount = 0; // settlements observed so far
+let equityPeak: bigint = SCALE; // high-water mark for the drawdown brake
+let sessionStart: number | null = null; // close time of the very first bar
+
+function trackerFor(asset: string): Tracker {
+  let tr = trackers.get(asset);
+  if (tr === undefined) {
+    tr = {
       closes: [],
-      emaF: null,
-      emaS: null,
-      lastZ96: null,
-      latestClose: null,
-      peak: null,
-      entryPx: null,
-      entryStep: -1,
-      forced: false,
-      added: 0,
-      coolUntil: -1,
-      lastT: null,
+      fast: null,
+      slow: null,
+      fastPrev: null,
+      volVar: null,
+      lastClose: null,
+      lastSeenT: null,
+      entryFill: null,
+      entryBar: -1,
+      peakClose: null,
+      token: false,
+      restingUntil: -1,
     };
-    assets.set(asset, s);
+    trackers.set(asset, tr);
   }
-  return s;
+  return tr;
 }
 
-function totalHoldings(): bigint {
-  let e = btc;
-  for (const [a, q] of pos) {
-    if (q > 0n) {
-      const lc = assets.get(a)?.latestClose;
-      if (lc !== null && lc !== undefined) e += (q * lc) / PBTC;
-    }
-  }
-  return e;
+function barIndex(t: number): number {
+  if (sessionStart === null) return 0;
+  return Math.round((t - sessionStart) / BAR_MS);
 }
 
-/** Apply this asset's pending order if it fills at this candle's open (next-step candle). */
-function applyFills(c: Candle): void {
-  const keep: Pending[] = [];
-  for (const p of pending) {
-    if (p.asset !== c.asset) {
-      keep.push(p);
+/** Mark-to-market equity: cash plus every holding valued at its latest close. */
+function equityNow(): bigint {
+  let total = cash;
+  for (const [asset, qty] of holdings) {
+    if (qty <= 0n) continue;
+    const mark = trackers.get(asset)?.lastClose;
+    if (mark !== null && mark !== undefined) total += (qty * mark) / SCALE;
+  }
+  return total;
+}
+
+function positionWeight(asset: string, equity: bigint): number {
+  const qty = holdings.get(asset) ?? 0n;
+  const mark = trackers.get(asset)?.lastClose;
+  if (qty <= 0n || mark === null || mark === undefined || equity <= 0n) return 0;
+  return Number((qty * mark) / SCALE) / Number(equity);
+}
+
+function investedWeight(equity: bigint): number {
+  let w = 0;
+  for (const asset of holdings.keys()) w += positionWeight(asset, equity);
+  return w;
+}
+
+function openNames(): number {
+  let n = 0;
+  for (const qty of holdings.values()) if (qty > 0n) n += 1;
+  return n;
+}
+
+// ---- settlement --------------------------------------------------------------
+
+/**
+ * Settle any ticket for this asset whose decision bar is exactly one step in
+ * the past; it fills at this bar's open. Tickets whose settlement bar never
+ * arrives are dropped, matching the engine's rejection behaviour.
+ */
+function settle(bar: Bar): void {
+  const survivors: Ticket[] = [];
+  for (const tk of tickets) {
+    if (tk.asset !== bar.asset) {
+      survivors.push(tk);
       continue;
     }
-    if (c.t !== p.t + STEP_MS) continue; // no candle at the next step: rejected, drop
-    const s = stateOf(c.asset);
-    if (p.side === 'buy') {
-      const qty = (((p.amt * 9970n) / 10000n) * PBTC) / c.o;
-      if (qty > 0n) {
-        if ((pos.get(c.asset) ?? 0n) === 0n) {
-          s.entryPx = c.o;
-          s.peak = c.c;
-          s.added = 0;
-          s.entryStep = firstT === null ? 0 : Math.round((c.t - firstT) / STEP_MS);
-          s.forced = p.forced === true;
-        }
-        btc -= p.amt;
-        pos.set(c.asset, (pos.get(c.asset) ?? 0n) + qty);
-        trades += 1;
+    if (bar.t !== tk.decidedAt + BAR_MS) continue; // settlement bar missing: void
+    const tr = trackerFor(bar.asset);
+    if (tk.side === 'buy') {
+      const afterFee = (tk.amount * FEE_NUM) / FEE_DEN;
+      const qty = (afterFee * SCALE) / bar.open;
+      if (qty <= 0n) continue;
+      if ((holdings.get(bar.asset) ?? 0n) === 0n) {
+        tr.entryFill = bar.open;
+        tr.entryBar = barIndex(bar.t);
+        tr.peakClose = bar.close;
+        tr.token = tk.token;
       }
+      cash -= tk.amount;
+      holdings.set(bar.asset, (holdings.get(bar.asset) ?? 0n) + qty);
+      filledCount += 1;
     } else {
-      const gross = (p.amt * c.o) / PBTC;
-      btc += (gross * 9970n) / 10000n;
-      pos.set(c.asset, (pos.get(c.asset) ?? 0n) - p.amt);
-      trades += 1;
-      if ((pos.get(c.asset) ?? 0n) <= 0n) {
-        s.peak = null;
-        s.entryPx = null;
+      const deliver = tk.amount < (holdings.get(bar.asset) ?? 0n)
+        ? tk.amount
+        : (holdings.get(bar.asset) ?? 0n);
+      if (deliver <= 0n) continue;
+      const gross = (deliver * bar.open) / SCALE;
+      cash += (gross * FEE_NUM) / FEE_DEN;
+      holdings.set(bar.asset, (holdings.get(bar.asset) ?? 0n) - deliver);
+      filledCount += 1;
+      if ((holdings.get(bar.asset) ?? 0n) <= 0n) {
+        tr.entryFill = null;
+        tr.peakClose = null;
+        tr.token = false;
       }
     }
   }
-  pending = keep;
+  tickets = survivors;
 }
 
-interface Indicators {
-  px: number;
-  ef: number;
-  es: number;
-  mom24: number;
-  z24: number;
-  z96: number;
+// ---- signal statistics ---------------------------------------------------------
+
+interface Signals {
+  price: number;
+  fast: number;
+  slow: number;
+  fastRising: boolean;
+  momShort: number;
+  momLong: number;
   vol: number;
-  hi48: number;
+  shelf: number; // highest close across the breakout lookback, excluding now
 }
 
-function indicators(s: AssetState): Indicators | null {
-  const h = s.closes;
-  if (h.length < P.minBars || s.emaF === null || s.emaS === null) return null;
-  if (!Number.isFinite(s.emaF) || !Number.isFinite(s.emaS)) return null;
+function computeSignals(tr: Tracker): Signals | null {
+  const h = tr.closes;
+  if (h.length < CFG.warmupBars) return null;
+  if (tr.fast === null || tr.slow === null || tr.fastPrev === null) return null;
+  if (tr.volVar === null) return null;
   const n = h.length;
-  const px = h[n - 1];
-  // Edge cases: missing/zero/negative closes anywhere in the lookback windows
-  // invalidate the signal rather than producing NaN/Infinity z-scores.
-  if (!Number.isFinite(px) || px <= 0) return null;
-  const base24 = h[n - 25];
-  const n96 = Math.min(96, n - 1);
-  const base96 = h[n - 1 - n96];
-  if (!Number.isFinite(base24) || base24 <= 0 || !Number.isFinite(base96) || base96 <= 0) return null;
-  const mom24 = px / base24 - 1;
-  const mom96 = px / base96 - 1;
-  if (!Number.isFinite(mom24) || !Number.isFinite(mom96)) return null;
-  let ss = 0;
-  let cnt = 0;
-  for (let i = Math.max(1, n - 48); i < n; i++) {
-    if (!Number.isFinite(h[i]) || !Number.isFinite(h[i - 1]) || h[i] <= 0 || h[i - 1] <= 0) continue;
-    const r = Math.log(h[i] / h[i - 1]);
-    if (!Number.isFinite(r)) continue;
-    ss += r * r;
-    cnt += 1;
-  }
-  if (cnt < 12) return null; // too few usable returns to trust the vol estimate
-  const vol = Math.sqrt(ss / cnt);
+  const price = h[n - 1];
+  if (!Number.isFinite(price) || price <= 0) return null;
+
+  const shortBase = h[n - 1 - CFG.momShortBars];
+  const longBase = h[n - 1 - CFG.momLongBars];
+  if (!Number.isFinite(shortBase) || shortBase <= 0) return null;
+  if (!Number.isFinite(longBase) || longBase <= 0) return null;
+  const momShort = price / shortBase - 1;
+  const momLong = price / longBase - 1;
+  if (!Number.isFinite(momShort) || !Number.isFinite(momLong)) return null;
+
+  const vol = Math.sqrt(tr.volVar);
   if (!Number.isFinite(vol)) return null;
-  // Near-zero vol makes z-scores explode on trivial moves. Floor the vol used
-  // for z-scores at minVol (entries then fail on merit), but still return
-  // indicators so trailing/hard stops keep protecting open positions.
-  const zVol = Math.max(vol, P.minVol);
-  const z24 = mom24 / (zVol * Math.sqrt(24));
-  const z96 = mom96 / (zVol * Math.sqrt(n96));
-  if (!Number.isFinite(z24) || !Number.isFinite(z96)) return null;
-  let hi48 = px;
-  for (let i = Math.max(0, n - 48); i < n; i++) {
-    if (Number.isFinite(h[i]) && h[i] > hi48) hi48 = h[i];
+
+  let shelf = 0;
+  for (let i = n - 1 - CFG.breakoutBars; i < n - 1; i++) {
+    if (Number.isFinite(h[i]) && h[i] > shelf) shelf = h[i];
   }
-  return { px, ef: s.emaF, es: s.emaS, mom24, z24, z96, vol, hi48 };
+  if (shelf <= 0) return null;
+
+  return {
+    price,
+    fast: tr.fast,
+    slow: tr.slow,
+    fastRising: tr.fast > tr.fastPrev,
+    momShort,
+    momLong,
+    vol,
+    shelf,
+  };
 }
 
-function marketZ(): number {
-  let sum = 0;
-  let cnt = 0;
-  for (const s of assets.values()) {
-    if (s.lastZ96 !== null) {
-      sum += s.lastZ96;
-      cnt += 1;
+/** Share of warmed-up assets whose slow trend and long momentum both point up. */
+function basketBreadth(): number {
+  let healthy = 0;
+  let counted = 0;
+  for (const tr of trackers.values()) {
+    const sig = computeSignals(tr);
+    if (sig === null) continue;
+    counted += 1;
+    if (sig.fast > sig.slow && sig.momLong > 0) healthy += 1;
+  }
+  return counted === 0 ? 0 : healthy / counted;
+}
+
+/** Asset with the strongest long momentum right now (for the token trade). */
+function strongestAsset(): string | null {
+  let best: string | null = null;
+  let bestMom = -Infinity;
+  for (const [asset, tr] of trackers) {
+    const sig = computeSignals(tr);
+    if (sig !== null && sig.momLong > bestMom) {
+      bestMom = sig.momLong;
+      best = asset;
     }
   }
-  return cnt > 0 ? sum / cnt : 0;
+  return best;
 }
 
-function sellAll(asset: string, t: number): string {
-  pending.push({ asset, side: 'sell', pct: 100, amt: pos.get(asset) ?? 0n, t });
-  return '{"action":"sell","pct":100}';
-}
+// ---- order placement -----------------------------------------------------------
 
-function buy(asset: string, pctIn: number, t: number, e: bigint, forced = false): string {
-  let pct = pctIn;
+function placeBuy(asset: string, pctWanted: number, t: number, equity: bigint, token = false): string {
   let reserved = 0n;
-  for (const p of pending) if (p.side === 'buy') reserved += p.amt;
-  let spend = (e * BigInt(pct)) / 100n;
-  if (spend > btc - reserved) {
-    if (e <= 0n) return HOLD;
-    pct = Number(((btc - reserved) * 100n) / e);
-    if (pct < 20) return HOLD;
-    spend = (e * BigInt(pct)) / 100n;
+  for (const tk of tickets) if (tk.side === 'buy') reserved += tk.amount;
+  const spendable = cash - reserved;
+  if (spendable <= 0n || equity <= 0n) return HOLD_LINE;
+
+  let pct = pctWanted;
+  let spend = (equity * BigInt(pct)) / 100n;
+  if (spend > spendable) {
+    pct = Number((spendable * 100n) / equity);
+    if (pct < CFG.minBuyPct) return HOLD_LINE;
+    spend = (equity * BigInt(pct)) / 100n;
   }
-  pending.push({ asset, side: 'buy', pct, amt: spend, t, forced });
+  if (spend <= 0n) return HOLD_LINE;
+  tickets.push({ asset, side: 'buy', pct, amount: spend, decidedAt: t, token });
   return `{"action":"buy","pct":${pct}}`;
 }
 
-function decide(c: Candle): string {
-  if (firstT === null) firstT = c.t;
-  const k = Math.round((c.t - firstT) / STEP_MS);
-  const a = c.asset;
-  const s = stateOf(a);
-  // Duplicate or out-of-order candle for this asset: answer hold without
-  // double-counting the close in EMAs/momentum or re-applying fills.
-  if (s.lastT !== null && c.t <= s.lastT) return HOLD;
-  s.lastT = c.t;
-  applyFills(c);
-  s.latestClose = c.c;
-  if (s.peak !== null && c.c > s.peak) s.peak = c.c;
-
-  // Update signal state with this close.
-  const pxF = Number(c.c) / 1e12;
-  s.closes.push(pxF);
-  if (s.closes.length > 220) s.closes.splice(0, s.closes.length - 220);
-  const kF = 2 / (P.emaFast + 1);
-  const kS = 2 / (P.emaSlow + 1);
-  s.emaF = s.emaF === null ? pxF : pxF * kF + s.emaF * (1 - kF);
-  s.emaS = s.emaS === null ? pxF : pxF * kS + s.emaS * (1 - kS);
-  const I = indicators(s);
-  if (I !== null) s.lastZ96 = I.z96;
-
-  const e = totalHoldings();
-  if (e > eqPeak) eqPeak = e;
-  const dd = eqPeak > 0n ? 1 - Number(e) / Number(eqPeak) : 0;
-  const heldQty = pos.get(a) ?? 0n;
-  const held = heldQty > 0n;
-  const w = e > 0n && held ? Number((heldQty * c.c) / PBTC) / Number(e) : 0;
-
-  if (held) {
-    if (I !== null) {
-      // A forced minimum-trade position has no trend behind it: cap its stop tighter and
-      // give it a time exit so it cannot bleed into a drawdown.
-      const stop = s.forced
-        ? Math.min(Math.max(P.stopMult * I.vol, P.stopMin), 0.02)
-        : Math.min(Math.max(P.stopMult * I.vol, P.stopMin), P.stopMax);
-      const peak = s.peak ?? c.c;
-      let lvl = Number(peak) * (1 - stop);
-      const ep = s.entryPx ?? c.c;
-      if (Number(peak) > Number(ep) * (1 + P.beGain)) lvl = Math.max(lvl, Number(ep) * 1.002);
-      if (Number(c.c) < lvl) {
-        s.coolUntil = k + P.cool;
-        return sellAll(a, c.t);
-      }
-      // Hard loss cap: independent of the peak-based trailing stop, never let a single
-      // position lose more than hardStop from its entry fill. Guards gap-downs where the
-      // peak was only marginally above entry and vol-based stop is at its ceiling.
-      if (Number(c.c) < Number(ep) * (1 - P.hardStop)) {
-        s.coolUntil = k + P.cool;
-        return sellAll(a, c.t);
-      }
-      if (s.forced && k - s.entryStep >= 48 && Number(c.c) < Number(ep) * 1.006) {
-        s.coolUntil = k + P.cool;
-        return sellAll(a, c.t);
-      }
-      if (I.px < I.es && I.mom24 < P.exitMom24) {
-        s.coolUntil = k + P.cool;
-        return sellAll(a, c.t);
-      }
-    }
-    if (w > P.trimW) {
-      const pct = Math.max(20, Math.round((w - P.trimTo) * 100));
-      let qty = (((e * BigInt(pct)) / 100n) * PBTC) / c.c;
-      if (qty > heldQty) qty = heldQty;
-      if (qty > 0n) {
-        pending.push({ asset: a, side: 'sell', pct, amt: qty, t: c.t });
-        return `{"action":"sell","pct":${pct}}`;
-      }
-      return HOLD;
-    }
-    if (
-      I !== null &&
-      k < P.lastBuyStep &&
-      s.added < P.maxAdds &&
-      I.px >= I.hi48 * 0.999 &&
-      I.z24 > P.addZ24 &&
-      I.z96 > 0 &&
-      w < P.maxW
-    ) {
-      s.added += 1;
-      s.forced = false; // a real trend developed; manage it as a trend position from here
-      return buy(a, P.addPct, c.t, e);
-    }
-    return HOLD;
-  }
-
-  // Flat. Guarantee at least one filled trade: near the end, take a minimum position
-  // in the asset with the strongest 24h trend if we have never traded.
-  if (trades === 0 && pending.length === 0 && k >= P.forceStep && k < P.lastBuyStep) {
-    let best: string | null = null;
-    let bz = -Infinity;
-    for (const [name, st] of assets) {
-      if (st.lastZ96 !== null && st.lastZ96 > bz) {
-        bz = st.lastZ96;
-        best = name;
-      }
-    }
-    if (best === a) return buy(a, 20, c.t, e, true);
-  }
-
-  if (I === null || k >= P.lastBuyStep || k < s.coolUntil) return HOLD;
-
-  let nHeld = 0;
-  let totW = 0;
-  for (const [name, q] of pos) {
-    if (q > 0n) {
-      nHeld += 1;
-      const lc = assets.get(name)?.latestClose;
-      if (lc !== null && lc !== undefined && e > 0n) totW += Number((q * lc) / PBTC) / Number(e);
-    }
-  }
-
-  let up =
-    I.px > I.es &&
-    I.ef > I.es &&
-    I.z24 > P.entryZ24 &&
-    I.z96 > P.entryZ96 &&
-    marketZ() > P.mktZ &&
-    I.vol <= P.maxVol; // extreme-vol regime: next-open fills can gap through stops; stay in BTC
-  if (dd > P.brakeDd && I.z24 < P.brakeZ24) up = false;
-  if (up && nHeld < P.maxPos && totW < P.maxTot) {
-    const base = I.z24 > P.hiZ24 ? P.entryPctHi : P.entryPct;
-    let pct = Math.round((base * P.volRef) / Math.max(I.vol, 0.0015));
-    pct = Math.max(20, Math.min(55, pct));
-    // Position-cap guards: respect both the per-asset entry cap and the total
-    // invested-weight cap after this buy fills, not just before it. If the
-    // remaining headroom cannot fund the 20% minimum order, skip the entry.
-    const headroomPct = Math.floor(Math.min(P.maxEntryW, P.maxTot - totW) * 100);
-    if (headroomPct < 20) return HOLD;
-    pct = Math.min(pct, headroomPct);
-    return buy(a, pct, c.t, e);
-  }
-  return HOLD;
+function placeSellAll(asset: string, t: number): string {
+  const qty = holdings.get(asset) ?? 0n;
+  if (qty <= 0n) return HOLD_LINE;
+  tickets.push({ asset, side: 'sell', pct: 100, amount: qty, decidedAt: t, token: false });
+  return '{"action":"sell","pct":100}';
 }
 
-function parseCandle(line: string): Candle | null {
+function hasTicket(asset: string, side: Side): boolean {
+  return tickets.some((tk) => tk.asset === asset && tk.side === side);
+}
+
+// ---- decision logic --------------------------------------------------------------
+
+function decide(bar: Bar): string {
+  if (sessionStart === null) sessionStart = bar.t;
+  const k = barIndex(bar.t);
+  const tr = trackerFor(bar.asset);
+
+  // A repeated or out-of-order bar must not double-count in the indicators
+  // or settle the same ticket twice.
+  if (tr.lastSeenT !== null && bar.t <= tr.lastSeenT) return HOLD_LINE;
+  tr.lastSeenT = bar.t;
+
+  settle(bar);
+  tr.lastClose = bar.close;
+  if (tr.peakClose !== null && bar.close > tr.peakClose) tr.peakClose = bar.close;
+
+  // Fold this close into the running statistics.
+  const priceF = Number(bar.close) / 1e12;
+  const prevClose = tr.closes.length > 0 ? tr.closes[tr.closes.length - 1] : null;
+  tr.closes.push(priceF);
+  if (tr.closes.length > 320) tr.closes.splice(0, tr.closes.length - 320);
+  tr.fastPrev = tr.fast;
+  const kFast = 2 / (CFG.fastSpan + 1);
+  const kSlow = 2 / (CFG.slowSpan + 1);
+  tr.fast = tr.fast === null ? priceF : priceF * kFast + tr.fast * (1 - kFast);
+  tr.slow = tr.slow === null ? priceF : priceF * kSlow + tr.slow * (1 - kSlow);
+  if (prevClose !== null && prevClose > 0 && priceF > 0) {
+    const r = Math.log(priceF / prevClose);
+    if (Number.isFinite(r)) {
+      tr.volVar = tr.volVar === null ? r * r : CFG.volAlpha * r * r + (1 - CFG.volAlpha) * tr.volVar;
+    }
+  }
+
+  const equity = equityNow();
+  if (equity > equityPeak) equityPeak = equity;
+  const drawdown = equityPeak > 0n ? 1 - Number(equity) / Number(equityPeak) : 0;
+  const qty = holdings.get(bar.asset) ?? 0n;
+  const holding = qty > 0n;
+  const sig = computeSignals(tr);
+
+  // ---- exits: checked before anything else, in strict priority order ----
+  if (holding) {
+    if (hasTicket(bar.asset, 'sell')) return HOLD_LINE; // exit already queued
+
+    // End of session: convert everything back to BTC so the score is realized.
+    if (k >= CFG.flattenBar) return placeSellAll(bar.asset, bar.t);
+
+    const entry = tr.entryFill ?? bar.close;
+    const peak = tr.peakClose ?? bar.close;
+    const closeN = Number(bar.close);
+    const entryN = Number(entry);
+    const peakN = Number(peak);
+    const gain = entryN > 0 ? closeN / entryN - 1 : 0;
+    const heldBars = k - tr.entryBar;
+
+    // Token positions (opened only to satisfy the minimum-trade rule) get a
+    // short leash: they must quickly prove a real trend or be closed.
+    if (tr.token) {
+      const proven = sig !== null && sig.price > sig.slow && sig.momLong > 0.02;
+      if (!proven && (heldBars >= CFG.forcedExitBars || gain < -0.02)) {
+        tr.restingUntil = k + CFG.cooldownBars;
+        return placeSellAll(bar.asset, bar.t);
+      }
+      if (!proven) return HOLD_LINE;
+      tr.token = false; // a genuine trend developed; manage it normally below
+    }
+
+    if (sig !== null) {
+      // Volatility-scaled trailing stop, floored at breakeven once the trade
+      // has banked a meaningful peak gain.
+      const trail = Math.min(Math.max(CFG.trailVolMultiple * sig.vol, CFG.trailFloor), CFG.trailCap);
+      let stopLevel = peakN * (1 - trail);
+      if (peakN > entryN * (1 + CFG.breakevenArm)) stopLevel = Math.max(stopLevel, entryN * 1.001);
+      if (closeN < stopLevel) {
+        tr.restingUntil = k + CFG.cooldownBars;
+        return placeSellAll(bar.asset, bar.t);
+      }
+      // Trend break: price under the fast EMA with short momentum confirming.
+      if (sig.price < sig.fast && sig.momShort < CFG.trendBreakMom) {
+        tr.restingUntil = k + CFG.cooldownBars;
+        return placeSellAll(bar.asset, bar.t);
+      }
+    }
+    // Absolute loss cap, independent of how the trailing stop is behaving.
+    if (closeN < entryN * (1 - CFG.lossCap)) {
+      tr.restingUntil = k + CFG.cooldownBars;
+      return placeSellAll(bar.asset, bar.t);
+    }
+    // Time stop: a day-old position that has made no progress is dead weight
+    // tying up the exposure budget; release it.
+    if (heldBars >= CFG.staleBars && gain < CFG.staleGain) {
+      tr.restingUntil = k + CFG.cooldownBars;
+      return placeSellAll(bar.asset, bar.t);
+    }
+    return HOLD_LINE;
+  }
+
+  // ---- entries ----
+  if (hasTicket(bar.asset, 'buy')) return HOLD_LINE;
+  if (k >= CFG.lastEntryBar) return HOLD_LINE;
+
+  // Minimum-trade guarantee: if the book has never traded and the session is
+  // well advanced, take a minimum-size position in the strongest asset. Its
+  // exit is governed by the short-leash token rules above.
+  if (filledCount === 0 && tickets.length === 0 && k >= CFG.forcedTradeBar) {
+    if (strongestAsset() === bar.asset) return placeBuy(bar.asset, CFG.minBuyPct, bar.t, equity, true);
+    return HOLD_LINE;
+  }
+
+  if (sig === null) return HOLD_LINE;
+  if (k < tr.restingUntil) return HOLD_LINE; // still cooling down after an exit
+  if (openNames() >= CFG.maxOpenNames) return HOLD_LINE;
+
+  const invested = investedWeight(equity);
+  if (invested >= CFG.exposureCeiling) return HOLD_LINE;
+
+  // Four-witness entry test.
+  const trendUp = sig.price > sig.slow && sig.fast > sig.slow && sig.fastRising;
+  const atShelf = sig.price >= sig.shelf * CFG.shelfTolerance;
+  const momentumOk = sig.momLong > CFG.momLongFloor && sig.momShort > 0;
+  const volOk = sig.vol >= CFG.volMin && sig.vol <= CFG.volMax;
+  const breadthOk = basketBreadth() >= CFG.breadthFloor;
+  if (!trendUp || !atShelf || !momentumOk || !volOk || !breadthOk) return HOLD_LINE;
+
+  // While the portfolio is in a meaningful drawdown, only exceptional
+  // momentum earns fresh exposure.
+  if (drawdown > CFG.drawdownBrake && sig.momLong < CFG.brakeMomFloor) return HOLD_LINE;
+
+  // Volatility-scaled sizing, then clipped by both the per-name ceiling and
+  // the remaining total-exposure headroom. If the headroom cannot fund the
+  // protocol minimum, skip rather than force an undersized order.
+  let pct = Math.round((CFG.baseBuyPct * CFG.volReference) / Math.max(sig.vol, 0.0012));
+  pct = Math.max(CFG.minBuyPct, Math.min(CFG.maxBuyPct, pct));
+  const headroomPct = Math.floor(Math.min(CFG.nameCeiling, CFG.exposureCeiling - invested) * 100);
+  if (headroomPct < CFG.minBuyPct) return HOLD_LINE;
+  pct = Math.min(pct, headroomPct);
+  return placeBuy(bar.asset, pct, bar.t, equity);
+}
+
+// ---- input parsing & main loop -------------------------------------------------
+
+function parseBar(line: string): Bar | null {
   try {
-    const x: unknown = JSON.parse(line);
-    if (x === null || typeof x !== 'object' || Array.isArray(x)) return null;
-    const o = x as Record<string, unknown>;
-    if (typeof o.asset !== 'string' || o.asset.length === 0 || o.asset.length > 32) return null;
-    if (typeof o.t !== 'number' || !Number.isSafeInteger(o.t) || o.t <= 0) return null;
-    if (typeof o.open !== 'string' || typeof o.close !== 'string') return null;
-    // Integer-string prices only: reject decimals/signs/whitespace that BigInt
-    // would otherwise throw on or silently misread, and reject absurd magnitudes.
-    if (!/^\d{1,30}$/.test(o.open) || !/^\d{1,30}$/.test(o.close)) return null;
-    const open = BigInt(o.open);
-    const close = BigInt(o.close);
+    const raw: unknown = JSON.parse(line);
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const rec = raw as Record<string, unknown>;
+    if (typeof rec.asset !== 'string' || rec.asset.length === 0 || rec.asset.length > 32) return null;
+    if (typeof rec.t !== 'number' || !Number.isSafeInteger(rec.t) || rec.t <= 0) return null;
+    if (typeof rec.open !== 'string' || typeof rec.close !== 'string') return null;
+    // Prices must be plain non-negative integer strings; anything else would
+    // either throw inside BigInt or silently misparse.
+    if (!/^\d{1,30}$/.test(rec.open) || !/^\d{1,30}$/.test(rec.close)) return null;
+    const open = BigInt(rec.open);
+    const close = BigInt(rec.close);
     if (open <= 0n || close <= 0n) return null;
-    return { asset: o.asset, t: o.t, o: open, c: close };
+    return { asset: rec.asset, t: rec.t, open, close };
   } catch {
     return null;
   }
 }
 
-/** Every stdin line (split on "\n" only), each answered before the next is read. */
-async function* stdinLines(): AsyncGenerator<string> {
-  let rest: Buffer = Buffer.alloc(0);
+/** Yield stdin lines split strictly on "\n", answering each before reading more. */
+async function* readLines(): AsyncGenerator<string> {
+  let buffer: Buffer = Buffer.alloc(0);
   for await (const chunk of process.stdin as AsyncIterable<Buffer>) {
-    rest = rest.length === 0 ? chunk : Buffer.concat([rest, chunk]);
-    for (let nl = rest.indexOf(0x0a); nl !== -1; nl = rest.indexOf(0x0a)) {
-      yield rest.subarray(0, nl).toString('utf8');
-      rest = rest.subarray(nl + 1);
+    buffer = buffer.length === 0 ? chunk : Buffer.concat([buffer, chunk]);
+    let nl = buffer.indexOf(0x0a);
+    while (nl !== -1) {
+      yield buffer.subarray(0, nl).toString('utf8');
+      buffer = buffer.subarray(nl + 1);
+      nl = buffer.indexOf(0x0a);
     }
   }
-  if (rest.length > 0) yield rest.toString('utf8');
+  if (buffer.length > 0) yield buffer.toString('utf8');
 }
 
-for await (const line of stdinLines()) {
-  const c = parseCandle(line);
-  process.stdout.write((c === null ? HOLD : decide(c)) + '\n');
+for await (const line of readLines()) {
+  const bar = parseBar(line);
+  process.stdout.write((bar === null ? HOLD_LINE : decide(bar)) + '\n');
 }
