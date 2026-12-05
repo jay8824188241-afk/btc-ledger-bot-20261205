@@ -21,22 +21,26 @@ const P = {
   emaFast: 12,
   emaSlow: 36,
   minBars: 26, // closes needed before indicators exist
-  entryZ24: 1.3, // 6h momentum z-score needed to enter
-  entryZ96: 0.2, // 24h momentum z-score floor
-  mktZ: 0.3, // mean 24h z across assets must exceed this (risk-on regime)
-  hiZ24: 1.9, // above this, use the larger entry size
+  entryZ24: 1.45, // 6h momentum z-score needed to enter (raised from 1.3: fewer marginal entries)
+  entryZ96: 0.35, // 24h momentum z-score floor (raised from 0.2: require day-scale confirmation)
+  mktZ: 0.4, // mean 24h z across assets must exceed this (risk-on regime; raised from 0.3)
+  hiZ24: 2.0, // above this, use the larger entry size
+  minVol: 0.0004, // below this 15m vol, z-scores are noise-dominated; treat as no signal
+  maxVol: 0.03, // above this 15m vol, entries are blocked (gap/news regime; stops cannot keep up)
   entryPct: 34,
   entryPctHi: 50,
   volRef: 0.0035, // reference 15m volatility for sizing
   addPct: 22,
   maxAdds: 1,
   addZ24: 1.0,
-  maxW: 0.65, // max weight per asset for adds
-  maxTot: 0.95, // max total invested weight for entries
+  maxW: 0.60, // max weight per asset for adds (tightened from 0.65 to cap single-name drawdown)
+  maxTot: 0.88, // max total invested weight for entries (tightened from 0.95; always keep >=12% BTC buffer)
   maxPos: 2,
+  maxEntryW: 0.55, // hard cap: no single entry may push one asset above this weight
+  hardStop: 0.055, // absolute loss cap vs entry fill: exit even if trailing stop has not triggered
   stopMult: 10.0, // trailing stop = clamp(stopMult * vol, stopMin, stopMax)
   stopMin: 0.034,
-  stopMax: 0.065,
+  stopMax: 0.060,
   beGain: 0.025, // once peak gain exceeds this, stop never goes below entry * 1.002
   exitMom24: -0.006, // trend exit: price below slow EMA and 6h momentum below this
   cool: 20, // bars of no re-entry after an exit
@@ -76,6 +80,7 @@ interface AssetState {
   forced: boolean; // position opened only to satisfy the minimum-trade bar
   added: number;
   coolUntil: number; // step index; no entry while step < coolUntil
+  lastT: number | null; // last accepted candle close time (duplicate/stale guard)
 }
 
 const assets = new Map<string, AssetState>();
@@ -101,6 +106,7 @@ function stateOf(asset: string): AssetState {
       forced: false,
       added: 0,
       coolUntil: -1,
+      lastT: null,
     };
     assets.set(asset, s);
   }
@@ -170,23 +176,42 @@ interface Indicators {
 function indicators(s: AssetState): Indicators | null {
   const h = s.closes;
   if (h.length < P.minBars || s.emaF === null || s.emaS === null) return null;
+  if (!Number.isFinite(s.emaF) || !Number.isFinite(s.emaS)) return null;
   const n = h.length;
   const px = h[n - 1];
-  const mom24 = px / h[n - 25] - 1;
+  // Edge cases: missing/zero/negative closes anywhere in the lookback windows
+  // invalidate the signal rather than producing NaN/Infinity z-scores.
+  if (!Number.isFinite(px) || px <= 0) return null;
+  const base24 = h[n - 25];
   const n96 = Math.min(96, n - 1);
-  const mom96 = px / h[n - 1 - n96] - 1;
+  const base96 = h[n - 1 - n96];
+  if (!Number.isFinite(base24) || base24 <= 0 || !Number.isFinite(base96) || base96 <= 0) return null;
+  const mom24 = px / base24 - 1;
+  const mom96 = px / base96 - 1;
+  if (!Number.isFinite(mom24) || !Number.isFinite(mom96)) return null;
   let ss = 0;
   let cnt = 0;
   for (let i = Math.max(1, n - 48); i < n; i++) {
+    if (!Number.isFinite(h[i]) || !Number.isFinite(h[i - 1]) || h[i] <= 0 || h[i - 1] <= 0) continue;
     const r = Math.log(h[i] / h[i - 1]);
+    if (!Number.isFinite(r)) continue;
     ss += r * r;
     cnt += 1;
   }
-  const vol = cnt > 0 ? Math.sqrt(ss / cnt) : 0;
-  const z24 = vol > 0 ? mom24 / (vol * Math.sqrt(24)) : 0;
-  const z96 = vol > 0 ? mom96 / (vol * Math.sqrt(n96)) : 0;
+  if (cnt < 12) return null; // too few usable returns to trust the vol estimate
+  const vol = Math.sqrt(ss / cnt);
+  if (!Number.isFinite(vol)) return null;
+  // Near-zero vol makes z-scores explode on trivial moves. Floor the vol used
+  // for z-scores at minVol (entries then fail on merit), but still return
+  // indicators so trailing/hard stops keep protecting open positions.
+  const zVol = Math.max(vol, P.minVol);
+  const z24 = mom24 / (zVol * Math.sqrt(24));
+  const z96 = mom96 / (zVol * Math.sqrt(n96));
+  if (!Number.isFinite(z24) || !Number.isFinite(z96)) return null;
   let hi48 = px;
-  for (let i = Math.max(0, n - 48); i < n; i++) if (h[i] > hi48) hi48 = h[i];
+  for (let i = Math.max(0, n - 48); i < n; i++) {
+    if (Number.isFinite(h[i]) && h[i] > hi48) hi48 = h[i];
+  }
   return { px, ef: s.emaF, es: s.emaS, mom24, z24, z96, vol, hi48 };
 }
 
@@ -227,6 +252,10 @@ function decide(c: Candle): string {
   const k = Math.round((c.t - firstT) / STEP_MS);
   const a = c.asset;
   const s = stateOf(a);
+  // Duplicate or out-of-order candle for this asset: answer hold without
+  // double-counting the close in EMAs/momentum or re-applying fills.
+  if (s.lastT !== null && c.t <= s.lastT) return HOLD;
+  s.lastT = c.t;
   applyFills(c);
   s.latestClose = c.c;
   if (s.peak !== null && c.c > s.peak) s.peak = c.c;
@@ -261,6 +290,13 @@ function decide(c: Candle): string {
       const ep = s.entryPx ?? c.c;
       if (Number(peak) > Number(ep) * (1 + P.beGain)) lvl = Math.max(lvl, Number(ep) * 1.002);
       if (Number(c.c) < lvl) {
+        s.coolUntil = k + P.cool;
+        return sellAll(a, c.t);
+      }
+      // Hard loss cap: independent of the peak-based trailing stop, never let a single
+      // position lose more than hardStop from its entry fill. Guards gap-downs where the
+      // peak was only marginally above entry and vol-based stop is at its ceiling.
+      if (Number(c.c) < Number(ep) * (1 - P.hardStop)) {
         s.coolUntil = k + P.cool;
         return sellAll(a, c.t);
       }
@@ -326,12 +362,23 @@ function decide(c: Candle): string {
   }
 
   let up =
-    I.px > I.es && I.ef > I.es && I.z24 > P.entryZ24 && I.z96 > P.entryZ96 && marketZ() > P.mktZ;
+    I.px > I.es &&
+    I.ef > I.es &&
+    I.z24 > P.entryZ24 &&
+    I.z96 > P.entryZ96 &&
+    marketZ() > P.mktZ &&
+    I.vol <= P.maxVol; // extreme-vol regime: next-open fills can gap through stops; stay in BTC
   if (dd > P.brakeDd && I.z24 < P.brakeZ24) up = false;
   if (up && nHeld < P.maxPos && totW < P.maxTot) {
     const base = I.z24 > P.hiZ24 ? P.entryPctHi : P.entryPct;
     let pct = Math.round((base * P.volRef) / Math.max(I.vol, 0.0015));
     pct = Math.max(20, Math.min(55, pct));
+    // Position-cap guards: respect both the per-asset entry cap and the total
+    // invested-weight cap after this buy fills, not just before it. If the
+    // remaining headroom cannot fund the 20% minimum order, skip the entry.
+    const headroomPct = Math.floor(Math.min(P.maxEntryW, P.maxTot - totW) * 100);
+    if (headroomPct < 20) return HOLD;
+    pct = Math.min(pct, headroomPct);
     return buy(a, pct, c.t, e);
   }
   return HOLD;
@@ -342,8 +389,12 @@ function parseCandle(line: string): Candle | null {
     const x: unknown = JSON.parse(line);
     if (x === null || typeof x !== 'object' || Array.isArray(x)) return null;
     const o = x as Record<string, unknown>;
-    if (typeof o.asset !== 'string' || typeof o.t !== 'number') return null;
+    if (typeof o.asset !== 'string' || o.asset.length === 0 || o.asset.length > 32) return null;
+    if (typeof o.t !== 'number' || !Number.isSafeInteger(o.t) || o.t <= 0) return null;
     if (typeof o.open !== 'string' || typeof o.close !== 'string') return null;
+    // Integer-string prices only: reject decimals/signs/whitespace that BigInt
+    // would otherwise throw on or silently misread, and reject absurd magnitudes.
+    if (!/^\d{1,30}$/.test(o.open) || !/^\d{1,30}$/.test(o.close)) return null;
     const open = BigInt(o.open);
     const close = BigInt(o.close);
     if (open <= 0n || close <= 0n) return null;
